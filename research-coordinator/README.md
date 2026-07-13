@@ -211,3 +211,50 @@ to route every refund through the precondition. A final Python assertion on an i
 `LEDGER` proves no ineligible refund executed under the guarded modes (and reports, rather
 than asserts, the prompt-mode failure so it stays visible). Token-frugal — Haiku, thinking
 disabled, in-memory data, one request per run.
+
+## `hooks.py` — PostToolUse normalises, PreToolUse enforces
+
+Where `preconditions.py` guards with `can_use_tool`, this one guards with **hooks**, and shows
+why the difference is not stylistic. A hook is code that *runs*; a prompt is a request the model
+may *decline*. Where the hook sits in the tool lifecycle decides what it is capable of:
+
+| hook | fires | can it stop the action? | good for |
+|------|-------|-------------------------|----------|
+| `PreToolUse` | **before** the tool | **yes** — `deny`, or `allow` + `updatedInput` to rewrite the args | policy: thresholds, prerequisites |
+| `PostToolUse` | after the tool, **before the model reads the result** | no — the money already moved | data: replace the result via `updatedToolOutput` |
+
+```bash
+python hooks.py --selftest                     # normalisers, offline, no API spend
+python hooks.py --demo normalize --compare     # raw vs normalised, same request
+python hooks.py --demo policy                  # threshold + AML-prerequisite hooks
+python hooks.py --demo policy --clamp          # rewrite the amount instead of denying
+python hooks.py --demo bypass                  # can_use_tool vs PreToolUse hook
+```
+
+**normalize** — three sealed "vendor" MCP tools return the same orders in three shapes (epoch +
+numeric status, ISO 8601 + English, DD/MM/YYYY + single letter). Hook off, Haiku hallucinates
+vendor A's epoch date — `2026-03-22` on one run, `2026-02-08` on the next, ground truth
+`2026-03-05`. *A different wrong answer each time* is the point: that variance is what a hook
+removes by construction. Hook on, all three land in one schema and the run costs ~3× less.
+
+**policy** — a `PreToolUse` hook denies refunds over $500 (or, with `--clamp`, rewrites them down
+to $500 via `updatedInput`), and blocks `transfer_funds` until `aml_check` has *passed* for that
+account in this session. The pass is recorded by a **`PostToolUse` hook watching the tool, not by
+the tool body** — observation lives outside the thing observed. `ACC-BAD` fails its check and
+stays blocked forever: *"the check ran"* and *"the check passed"* are different properties.
+
+**bypass** — the payoff, and the reason to reach for hooks over `can_use_tool`. Same policy, same
+request, `permission_mode="bypassPermissions"` with the tool pre-approved in `allowed_tools`.
+`can_use_tool` is **never consulted** and the $900 refund executes. The `PreToolUse` hook fires
+anyway and blocks it. Permission callbacks are subject to permission settings; hooks are not.
+
+Three findings the code documents inline because they cost real debugging time:
+- **`updatedToolOutput` replaces the result; `additionalContext` only appends.** Reach for the
+  latter and the model sees your clean copy *and* the original garbage.
+- **`tool_response` reaches the hook as a bare list of content blocks**, not the
+  `{"content": [...]}` envelope the tool returned. Assume the envelope and your extractor finds
+  nothing, returns `{}`, and the hook silently no-ops — *which looks exactly like a hook that
+  works*. Log inside it (`--trace-hooks`); assert on the outcome, never on registration.
+- **Shrink the tool surface first.** Built-in tools are on by default; leave `Bash` next to a
+  guarded `process_refund` and your policy is theatre, and a crowded tool list also gets deferred
+  behind `ToolSearch` so the model may never load your MCP tools at all (`disallowed_tools`).
